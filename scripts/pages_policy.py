@@ -40,12 +40,13 @@ ALLOWED_ACTIONS = frozenset({
     "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",  # v7.0.0
 })
 USES = re.compile(
-    r"(?im)^[ \t]*(?:-[ \t]*)?[\"']?uses[\"']?[ \t]*:[ \t]*([^#\r\n]+)")
+    r'''(?im)^[ \t]*(?:-[ \t]*)?(?:"uses"|'uses'|uses)'''
+    r"[ \t]*:[ \t]*([^\r\n]*)$")
 # Any flow-style or otherwise unparsed uses key is rejected. Supporting only
 # one-key-per-line forms keeps this stdlib-only scanner fail-closed.
 USES_KEY = re.compile(
-    r"(?im)(?:^[ \t]*(?:-[ \t]*)?|[,{][ \t\r\n]*)"
-    r"[\"']?uses[\"']?[ \t]*:")
+    r"(?im)(?:^[ \t]*(?:-[ \t]*)?|[,\[{][ \t\r\n]*)"
+    r'''(?:"uses"|'uses'|uses)[ \t]*:''')
 TOP_LEVEL_READ = re.compile(
     r"(?m)^permissions:[ \t]*(?:\r?\n)[ \t]+contents:[ \t]*[\"']?read[\"']?(?:[ \t]*(?:#.*)?)$")
 
@@ -57,18 +58,18 @@ TOP_LEVEL_READ = re.compile(
 PERMISSIONS_KEYS = re.compile(
     r"""(?im)(?<![A-Za-z0-9_-])(?:"permissions"|'permissions'|permissions)[ \t]*:""")
 TOP_LEVEL_PERMISSIONS_DECL = re.compile(r"(?m)^permissions:[ \t]*(?:#.*)?$")
-EXPLICIT_YAML_KEY = re.compile(r"(?m)^[ \t]*(?:-[ \t]*)?\?(?=[ \t]|$)")
+EXPLICIT_YAML_KEY = re.compile(
+    r"(?m)(?:^[ \t]*(?:-[ \t]*)?|[,\[{][ \t\r\n]*)\?(?=[ \t]|$)")
 YAML_MERGE_KEY = re.compile(r"(?m)(?:^|[ \t,{])(?:<<|['\"]<<['\"])[ \t]*:")
-# Tags can make a scanner-visible token part of a mapping key without putting
-# that key at the start of the node (for example, ``!!str uses``). Reject tags
-# where a block/flow node may begin instead of trying to interpret YAML tags.
-YAML_TAGGED_NODE = re.compile(
-    r"(?m)(?:^[ \t]*(?:-[ \t]*)?|[,\[{][ \t\r\n]*)!")
-# YAML anchor names are not required to start with a letter. Match the anchor
-# or alias indicator followed by any non-separator name byte so digit- and
-# Unicode-named aliases cannot synthesize a hidden ``uses`` key.
-YAML_ANCHOR = re.compile(
-    r"(?m)(?:^|[ \t,:-])[&*](?=[^ \t\r\n\[\]{},])")
+_YAML_NODE_START = r"(?:^[ \t]*(?:-[ \t]*)?|[,\[{][ \t\r\n]*)"
+YAML_ALIAS_KEY = re.compile(
+    rf"(?m){_YAML_NODE_START}\*(?=[^ \t\r\n\[\]{{}},:&*])"
+    r"[^ \t\r\n\[\]{},:&*]+[ \t]*:")
+_YAML_PROPERTY = r"(?:!<[^>\r\n]+>|![^ \t\r\n\[\]{},]+|!|&[^ \t\r\n\[\]{},]+)"
+_YAML_SIMPLE_KEY = r'''(?:"[^"\r\n]+"|'[^'\r\n]+'|[^ \t\r\n\[\]{},:]+)'''
+YAML_PROPERTY_MAPPING_KEY = re.compile(
+    rf'''(?im){_YAML_NODE_START}(?:{_YAML_PROPERTY}[ \t]+)+'''
+    rf'''{_YAML_SIMPLE_KEY}[ \t]*:''')
 
 
 def _require_readonly_permissions(source: str, filename: str) -> None:
@@ -83,7 +84,8 @@ def _require_readonly_permissions(source: str, filename: str) -> None:
         raise PolicyError(
             f"workflow lacks explicit top-level contents: read permissions: {filename!r}")
     if (EXPLICIT_YAML_KEY.search(source) or YAML_MERGE_KEY.search(source)
-            or YAML_TAGGED_NODE.search(source) or YAML_ANCHOR.search(source)):
+            or YAML_ALIAS_KEY.search(source)
+            or YAML_PROPERTY_MAPPING_KEY.search(source)):
         raise PolicyError(
             f"unsupported YAML key, tag, anchor or merge: {filename!r}")
 
@@ -157,6 +159,29 @@ def _canonicalize_yaml_escapes(source: str) -> str:
     return "".join(canonical)
 
 
+def _require_yaml_characters(source: str, filename: str) -> None:
+    """Reject characters forbidden by the YAML character production."""
+    for character in source:
+        value = ord(character)
+        if ((value < 0x20 and character not in "\t\r\n")
+                or 0x7f <= value <= 0x84 or 0x86 <= value <= 0x9f
+                or 0xd800 <= value <= 0xdfff or value in (0xfffe, 0xffff)):
+            raise PolicyError(
+                f"workflow contains a forbidden YAML character: {filename!r}")
+
+
+def _allowed_action_value(raw: str) -> bool:
+    """Accept only an exact pinned action, optionally quoted and commented."""
+    value = raw.rstrip()
+    comment = re.search(r"[ \t]+#", value)
+    if comment is not None:
+        value = value[:comment.start()].rstrip()
+    for action in ALLOWED_ACTIONS:
+        if value in (action, f"'{action}'", f'"{action}"'):
+            return True
+    return False
+
+
 def check(event: object, repository: str, workflows: Path) -> None:
     if repository != "QSOLKCB/RHEL-LAB":
         raise PolicyError("incorrect repository for RHEL-LAB guard")
@@ -177,15 +202,19 @@ def check(event: object, repository: str, workflows: Path) -> None:
             if not line.lstrip().startswith("#")
         )
         canonical = _canonicalize_yaml_escapes(active)
+        _require_yaml_characters(canonical, path.name)
         if any(marker.search(canonical) for marker in PUBLISH_MARKERS):
             raise PolicyError(f"Pages deployment reference in {path.name!r}")
         _require_readonly_permissions(canonical, path.name)
-        uses = list(USES.finditer(canonical))
+        canonical_uses = list(USES.finditer(canonical))
+        raw_uses = list(USES.finditer(active))
+        if len(raw_uses) != len(canonical_uses):
+            raise PolicyError(
+                f"unsupported escaped uses representation in {path.name!r}")
         if USES_KEY.search(USES.sub("", canonical)):
             raise PolicyError(f"unsupported uses representation in {path.name!r}")
-        for match in uses:
-            action = match.group(1).strip().strip("\"'")
-            if action not in ALLOWED_ACTIONS:
+        for match in raw_uses:
+            if not _allowed_action_value(match.group(1)):
                 raise PolicyError(
                     f"unapproved local, reusable, or third-party action in {path.name!r}")
 
