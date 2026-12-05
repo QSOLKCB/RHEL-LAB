@@ -59,7 +59,16 @@ PERMISSIONS_KEYS = re.compile(
 TOP_LEVEL_PERMISSIONS_DECL = re.compile(r"(?m)^permissions:[ \t]*(?:#.*)?$")
 EXPLICIT_YAML_KEY = re.compile(r"(?m)^[ \t]*(?:-[ \t]*)?\?(?=[ \t]|$)")
 YAML_MERGE_KEY = re.compile(r"(?m)(?:^|[ \t,{])(?:<<|['\"]<<['\"])[ \t]*:")
-YAML_ANCHOR = re.compile(r"(?m)(?:^|[ \t,:-])[&*][A-Za-z_][A-Za-z0-9_-]*")
+# Tags can make a scanner-visible token part of a mapping key without putting
+# that key at the start of the node (for example, ``!!str uses``). Reject tags
+# where a block/flow node may begin instead of trying to interpret YAML tags.
+YAML_TAGGED_NODE = re.compile(
+    r"(?m)(?:^[ \t]*(?:-[ \t]*)?|[,\[{][ \t\r\n]*)!")
+# YAML anchor names are not required to start with a letter. Match the anchor
+# or alias indicator followed by any non-separator name byte so digit- and
+# Unicode-named aliases cannot synthesize a hidden ``uses`` key.
+YAML_ANCHOR = re.compile(
+    r"(?m)(?:^|[ \t,:-])[&*](?=[^ \t\r\n\[\]{},])")
 
 
 def _require_readonly_permissions(source: str, filename: str) -> None:
@@ -74,8 +83,9 @@ def _require_readonly_permissions(source: str, filename: str) -> None:
         raise PolicyError(
             f"workflow lacks explicit top-level contents: read permissions: {filename!r}")
     if (EXPLICIT_YAML_KEY.search(source) or YAML_MERGE_KEY.search(source)
-            or YAML_ANCHOR.search(source)):
-        raise PolicyError(f"unsupported YAML key, anchor or merge: {filename!r}")
+            or YAML_TAGGED_NODE.search(source) or YAML_ANCHOR.search(source)):
+        raise PolicyError(
+            f"unsupported YAML key, tag, anchor or merge: {filename!r}")
 
 
 _YAML_SIMPLE_ESCAPES = {

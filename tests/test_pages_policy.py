@@ -270,6 +270,34 @@ class PagesPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(policy.PolicyError, "YAML key"):
             policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
 
+    def test_tagged_action_key_rejected(self):
+        path = self.workflows / "tagged.yml"
+        variants = (
+            "!!str uses",
+            "! uses",
+            "!<tag:yaml.org,2002:str> uses",
+        )
+        for key in variants:
+            with self.subTest(key=key):
+                path.write_text(
+                    "name: Tagged key\npermissions:\n  contents: read\n"
+                    "jobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                    f"      - {key}: owner/action@deadbeef\n",
+                    encoding="utf-8")
+                with self.assertRaisesRegex(policy.PolicyError, "tag"):
+                    policy.check(self.event, "QSOLKCB/RHEL-LAB",
+                                 self.workflows)
+
+    def test_digit_named_yaml_alias_action_key_rejected(self):
+        path = self.workflows / "numeric-alias.yml"
+        path.write_text(
+            "name: &0 uses\npermissions:\n  contents: read\n"
+            "jobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n"
+            "      - *0: owner/action@deadbeef\n",
+            encoding="utf-8")
+        with self.assertRaisesRegex(policy.PolicyError, "anchor"):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
     def test_cli_fail_closed(self):
         self.event["repository"]["has_pages"] = True
         file = self.root / "event.json"
