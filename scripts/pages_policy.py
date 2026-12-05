@@ -25,7 +25,69 @@ PUBLISH_MARKERS = (
     re.compile(r"""(?im)^[ \t]*["']?pages["']?[ \t]*:[ \t]*["']?write["']?(?=[ \t]*(?:#|$))"""),
     re.compile(r"""(?i)[,{][ \t\r\n]*["']?pages["']?[ \t]*:[ \t]*["']?write["']?(?=[ \t]*(?:,|\}|#|$))"""),
     re.compile(r"\bgh-pages\b", re.I),
+    re.compile(r"(?im)^[ \t]*permissions[ \t]*:[ \t]*[\"']?write-all[\"']?(?:[ \t]*(?:#.*)?)$"),
+    re.compile(r"(?im)^[ \t]*[\"']?[a-z][a-z-]*[\"']?[ \t]*:[ \t]*[\"']?write[\"']?(?:[ \t]*(?:#.*)?)$"),
+    # A job may override safe workflow-level permissions with a flow mapping.
+    re.compile(
+        r"(?ims)^[ \t]*[\"']?permissions[\"']?[ \t]*:[ \t]*\{"
+        r"(?=[^}]*[\"']?[a-z][a-z-]*[\"']?[ \t]*:[ \t]*"
+        r"[\"']?write[\"']?[ \t]*(?:,|\}))[^}]*\}"),
+    re.compile(r"(?i)\b(?:api\.github\.com/repos/[^\s]+/pages|/pages/builds|/pages/deployment)\b"),
 )
+
+ALLOWED_ACTIONS = frozenset({
+    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",  # v7.0.1
+    "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",  # v7.0.0
+})
+USES = re.compile(
+    r'''(?im)^[ \t]*(?:-[ \t]*)?(?:"uses"|'uses'|uses)'''
+    r"[ \t]*:[ \t]*([^\r\n]*)$")
+# Any flow-style or otherwise unparsed uses key is rejected. Supporting only
+# one-key-per-line forms keeps this stdlib-only scanner fail-closed.
+USES_KEY = re.compile(
+    r"(?im)(?:^[ \t]*(?:-[ \t]*)?|[,\[{][ \t\r\n]*)"
+    r'''(?:"uses"|'uses'|uses)[ \t]*:''')
+TOP_LEVEL_READ = re.compile(
+    r"(?m)^permissions:[ \t]*(?:\r?\n)[ \t]+contents:[ \t]*[\"']?read[\"']?(?:[ \t]*(?:#.*)?)$")
+
+# The no-Pages guard is deliberately NOT a general-purpose YAML parser.
+# Only a single top-level block-style permissions declaration is accepted.
+# Every other declaration (job override, flow mapping, folded scalar, quoted
+# key, duplicate key, etc.) fails closed. A README or shell script containing
+# the literal syntax may also be rejected, which is intentional here.
+PERMISSIONS_KEYS = re.compile(
+    r"""(?im)(?<![A-Za-z0-9_-])(?:"permissions"|'permissions'|permissions)[ \t]*:""")
+TOP_LEVEL_PERMISSIONS_DECL = re.compile(r"(?m)^permissions:[ \t]*(?:#.*)?$")
+EXPLICIT_YAML_KEY = re.compile(
+    r"(?m)(?:^[ \t]*(?:-[ \t]*)?|[,\[{][ \t\r\n]*)\?(?=[ \t]|$)")
+YAML_MERGE_KEY = re.compile(r"(?m)(?:^|[ \t,{])(?:<<|['\"]<<['\"])[ \t]*:")
+_YAML_NODE_START = r"(?:^[ \t]*(?:-[ \t]*)?|[,\[{][ \t\r\n]*)"
+YAML_ALIAS_KEY = re.compile(
+    rf"(?m){_YAML_NODE_START}\*(?=[^ \t\r\n\[\]{{}},:&*])"
+    r"[^ \t\r\n\[\]{},:&*]+[ \t]*:")
+_YAML_PROPERTY = r"(?:!<[^>\r\n]+>|![^ \t\r\n\[\]{},]+|!|&[^ \t\r\n\[\]{},]+)"
+_YAML_SIMPLE_KEY = r'''(?:"[^"\r\n]+"|'[^'\r\n]+'|[^ \t\r\n\[\]{},:]+)'''
+YAML_PROPERTY_MAPPING_KEY = re.compile(
+    rf'''(?im){_YAML_NODE_START}(?:{_YAML_PROPERTY}[ \t]+)+'''
+    rf'''{_YAML_SIMPLE_KEY}[ \t]*:''')
+
+
+def _require_readonly_permissions(source: str, filename: str) -> None:
+    """Reject permission grammars that cannot be audited without a YAML parser."""
+    declaration = TOP_LEVEL_PERMISSIONS_DECL.search(source)
+    occurrences = list(PERMISSIONS_KEYS.finditer(source))
+    if (declaration is None or len(occurrences) != 1 or
+            declaration.start() != occurrences[0].start()):
+        raise PolicyError(
+            f"workflow has unsupported, duplicate, or job-level permissions: {filename!r}")
+    if TOP_LEVEL_READ.search(source) is None:
+        raise PolicyError(
+            f"workflow lacks explicit top-level contents: read permissions: {filename!r}")
+    if (EXPLICIT_YAML_KEY.search(source) or YAML_MERGE_KEY.search(source)
+            or YAML_ALIAS_KEY.search(source)
+            or YAML_PROPERTY_MAPPING_KEY.search(source)):
+        raise PolicyError(
+            f"unsupported YAML key, tag, anchor or merge: {filename!r}")
 
 
 _YAML_SIMPLE_ESCAPES = {
@@ -97,6 +159,29 @@ def _canonicalize_yaml_escapes(source: str) -> str:
     return "".join(canonical)
 
 
+def _require_yaml_characters(source: str, filename: str) -> None:
+    """Reject characters forbidden by the YAML character production."""
+    for character in source:
+        value = ord(character)
+        if ((value < 0x20 and character not in "\t\r\n")
+                or 0x7f <= value <= 0x84 or 0x86 <= value <= 0x9f
+                or 0xd800 <= value <= 0xdfff or value in (0xfffe, 0xffff)):
+            raise PolicyError(
+                f"workflow contains a forbidden YAML character: {filename!r}")
+
+
+def _allowed_action_value(raw: str) -> bool:
+    """Accept only an exact pinned action, optionally quoted and commented."""
+    value = raw.rstrip()
+    comment = re.search(r"[ \t]+#", value)
+    if comment is not None:
+        value = value[:comment.start()].rstrip()
+    for action in ALLOWED_ACTIONS:
+        if value in (action, f"'{action}'", f'"{action}"'):
+            return True
+    return False
+
+
 def check(event: object, repository: str, workflows: Path) -> None:
     if repository != "QSOLKCB/RHEL-LAB":
         raise PolicyError("incorrect repository for RHEL-LAB guard")
@@ -117,8 +202,21 @@ def check(event: object, repository: str, workflows: Path) -> None:
             if not line.lstrip().startswith("#")
         )
         canonical = _canonicalize_yaml_escapes(active)
+        _require_yaml_characters(canonical, path.name)
         if any(marker.search(canonical) for marker in PUBLISH_MARKERS):
             raise PolicyError(f"Pages deployment reference in {path.name!r}")
+        _require_readonly_permissions(canonical, path.name)
+        canonical_uses = list(USES.finditer(canonical))
+        raw_uses = list(USES.finditer(active))
+        if len(raw_uses) != len(canonical_uses):
+            raise PolicyError(
+                f"unsupported escaped uses representation in {path.name!r}")
+        if USES_KEY.search(USES.sub("", canonical)):
+            raise PolicyError(f"unsupported uses representation in {path.name!r}")
+        for match in raw_uses:
+            if not _allowed_action_value(match.group(1)):
+                raise PolicyError(
+                    f"unapproved local, reusable, or third-party action in {path.name!r}")
 
 
 def main(argv: list[str] | None = None) -> int:

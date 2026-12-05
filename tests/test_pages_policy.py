@@ -52,6 +52,129 @@ class PagesPolicyTests(unittest.TestCase):
         with self.assertRaises(policy.PolicyError):
             policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
 
+    def test_write_all_permission_rejected(self):
+        (self.workflows / "bad.yml").write_text(
+            "permissions: write-all\n", encoding="utf-8")
+        with self.assertRaises(policy.PolicyError):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_unapproved_action_rejected(self):
+        (self.workflows / "bad.yml").write_text(
+            "permissions:\n  contents: read\nsteps:\n"
+            "  - uses: ./.github/actions/publish\n", encoding="utf-8")
+        with self.assertRaises(policy.PolicyError):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_named_unapproved_action_rejected(self):
+        (self.workflows / "bad.yml").write_text(
+            "permissions:\n  contents: read\njobs:\n  test:\n    steps:\n"
+            "      - name: Unapproved\n        uses: owner/action@deadbeef\n",
+            encoding="utf-8")
+        with self.assertRaises(policy.PolicyError):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_job_level_reusable_workflow_rejected(self):
+        (self.workflows / "bad.yml").write_text(
+            "permissions:\n  contents: read\njobs:\n  publish:\n"
+            "    uses: owner/repository/.github/workflows/publish.yml@main\n",
+            encoding="utf-8")
+        with self.assertRaises(policy.PolicyError):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_flow_style_uses_is_rejected_as_unsupported(self):
+        (self.workflows / "bad.yml").write_text(
+            "permissions:\n  contents: read\njobs:\n  test:\n"
+            "    steps: [{name: Unapproved, uses: owner/action@deadbeef}]\n",
+            encoding="utf-8")
+        with self.assertRaises(policy.PolicyError):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_flow_sequence_action_keys_are_rejected(self):
+        path = self.workflows / "bad.yml"
+        for steps in (
+            "[uses: owner/action@deadbeef]",
+            "['uses': owner/action@deadbeef]",
+            "[? uses: owner/action@deadbeef]",
+        ):
+            with self.subTest(steps=steps):
+                path.write_text(
+                    "permissions:\n  contents: read\nsteps: " + steps + "\n",
+                    encoding="utf-8")
+                with self.assertRaises(policy.PolicyError):
+                    policy.check(self.event, "QSOLKCB/RHEL-LAB",
+                                 self.workflows)
+
+    def test_named_approved_action_is_allowed(self):
+        (self.workflows / "safe.yml").write_text(
+            "permissions:\n  contents: read\njobs:\n  test:\n    steps:\n"
+            "      - name: Checkout\n"
+            "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n",
+            encoding="utf-8")
+        policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_supported_expression_and_shell_tokens_are_allowed(self):
+        (self.workflows / "syntax.yml").write_text(
+            "permissions:\n  contents: read\njobs:\n  test:\n"
+            "    runs-on: ubuntu-24.04\n    steps:\n"
+            "      - if: ${{ success() && !cancelled() }}\n"
+            "        run: |\n"
+            "          ! false\n"
+            "          printf '%s\\n' *0\n"
+            "          echo 'x: &anchor y: !tag z: *alias'\n",
+            encoding="utf-8")
+        policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_approved_action_comments_and_quotes_are_allowed(self):
+        path = self.workflows / "comments.yml"
+        action = next(iter(policy.ALLOWED_ACTIONS))
+        for value in (action + " # pinned", f"'{action}' # pinned",
+                      f'"{action}" # pinned'):
+            with self.subTest(value=value):
+                path.write_text(
+                    "permissions:\n  contents: read\nsteps:\n"
+                    f"  - uses: {value}\n", encoding="utf-8")
+                policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_action_value_must_match_exactly(self):
+        path = self.workflows / "ambiguous-action.yml"
+        action = next(iter(policy.ALLOWED_ACTIONS))
+        for value in (f'"{action}#not-the-pinned-ref"',
+                      f'"\'{action}\'"', f"{action}#suffix",
+                      f'"{action}\\\" # not-a-comment"',
+                      f'"{action}\\x22 # not-a-comment"'):
+            with self.subTest(value=value):
+                path.write_text(
+                    "permissions:\n  contents: read\nsteps:\n"
+                    f"  - uses: {value}\n", encoding="utf-8")
+                with self.assertRaises(policy.PolicyError):
+                    policy.check(self.event, "QSOLKCB/RHEL-LAB",
+                                 self.workflows)
+
+    def test_forbidden_yaml_characters_rejected(self):
+        path = self.workflows / "control.yml"
+        for value in ("bad\0name", '"bad\\0name"', "bad\x7fname"):
+            with self.subTest(value=value):
+                path.write_text(
+                    "name: " + value + "\npermissions:\n  contents: read\n",
+                    encoding="utf-8")
+                with self.assertRaisesRegex(policy.PolicyError, "character"):
+                    policy.check(self.event, "QSOLKCB/RHEL-LAB",
+                                 self.workflows)
+
+    def test_missing_explicit_read_permissions_rejected(self):
+        (self.workflows / "bad.yml").write_text(
+            "name: inherits repository defaults\n", encoding="utf-8")
+        with self.assertRaises(policy.PolicyError):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_direct_pages_api_rejected(self):
+        (self.workflows / "bad.yml").write_text(
+            "permissions:\n  contents: read\nsteps:\n"
+            "  - run: curl https://api.github.com/repos/o/r/pages\n",
+            encoding="utf-8")
+        with self.assertRaises(policy.PolicyError):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
     def test_inline_pages_write_permission_rejected(self):
         (self.workflows / "inline.yml").write_text(
             "permissions: {pages: write}\n", encoding="utf-8")
@@ -70,6 +193,22 @@ class PagesPolicyTests(unittest.TestCase):
             encoding="utf-8")
         with self.assertRaises(policy.PolicyError):
             policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_job_flow_write_permissions_rejected(self):
+        path = self.workflows / "bad.yml"
+        cases = (
+            "permissions: {contents: write, actions: write}",
+            "permissions: {contents: read, 'actions': 'write'}",
+        )
+        for permissions in cases:
+            with self.subTest(permissions=permissions):
+                path.write_text(
+                    "permissions:\n  contents: read\njobs:\n  test:\n    "
+                    + permissions + "\n    steps: []\n",
+                    encoding="utf-8")
+                with self.assertRaises(policy.PolicyError):
+                    policy.check(self.event, "QSOLKCB/RHEL-LAB",
+                                 self.workflows)
 
     def test_single_quoted_permissions_rejected(self):
         (self.workflows / "quoted.yml").write_text(
@@ -92,7 +231,7 @@ class PagesPolicyTests(unittest.TestCase):
 
     def test_similar_permission_value_not_rejected(self):
         (self.workflows / "other.yml").write_text(
-            'permissions: {pages: readonly, contents: read}\n',
+            "permissions:\n  contents: read\n  pages: readonly\n",
             encoding="utf-8")
         policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
 
@@ -132,15 +271,105 @@ class PagesPolicyTests(unittest.TestCase):
 
     def test_escaped_backslash_is_not_recursively_decoded(self):
         (self.workflows / "safe.yml").write_text(
+            'permissions:\n  contents: read\n'
             'run: "printf actions\\\\u002fdeploy-pages@v4"\n',
             encoding="utf-8")
         policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
 
     def test_comment_alone_not_a_publishing_workflow(self):
         (self.workflows / "safe.yaml").write_text(
-            "# This workflow never calls actions/deploy-pages@v4\nname: Safe\n",
+            "# This workflow never calls actions/deploy-pages@v4\n"
+            "name: Safe\npermissions:\n  contents: read\n",
             encoding="utf-8")
         policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+
+    def test_job_permissions_unsupported_forms_fail_closed(self):
+        """Job overrides cannot acquire token writes through YAML spellings."""
+        path = self.workflows / "override.yml"
+        variants = (
+            '    "permissions": write-all\n',
+            "    'permissions': write-all\n",
+            '    permissions: >-\n      write-all\n',
+            '    permissions: |-\n      write-all\n',
+            '    permissions: {contents: write}\n',
+            '    permissions: {"contents": "write"}\n',
+            '    permissions: &p write-all\n',
+            '    permissions: *p\n',
+            '    permissions: {contents: read, "actions": "write"}\n',
+        )
+        for candidate in variants:
+            with self.subTest(candidate=candidate):
+                path.write_text(
+                    "permissions:\n  contents: read\njobs:\n  test:\n"
+                    + candidate + "    steps: []\n", encoding="utf-8")
+                with self.assertRaises(policy.PolicyError):
+                    policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+        path.unlink()
+        for candidate in (
+            "jobs: {test: {permissions: write-all}}\n",
+            "jobs: {test: {permissions: {contents: write}}}\n",
+        ):
+            with self.subTest(candidate=candidate):
+                path.write_text("permissions:\n  contents: read\n" + candidate,
+                                encoding="utf-8")
+                with self.assertRaisesRegex(policy.PolicyError, "permissions"):
+                    policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_explicit_yaml_action_key_rejected(self):
+        path = self.workflows / "explicit.yml"
+        path.write_text(
+            "permissions:\n  contents: read\njobs:\n  test:\n"
+            "    steps:\n      - ? uses\n        : owner/action@deadbeef\n",
+            encoding="utf-8")
+        with self.assertRaisesRegex(policy.PolicyError, "YAML key"):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_yaml_alias_action_bypass_rejected(self):
+        path = self.workflows / "alias.yml"
+        path.write_text(
+            "permissions:\n  contents: read\njobs:\n  test:\n"
+            "    steps:\n      - &bad {uses: owner/action@deadbeef}\n",
+            encoding="utf-8")
+        with self.assertRaises(policy.PolicyError):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_tagged_action_key_rejected(self):
+        path = self.workflows / "tagged.yml"
+        variants = (
+            "!!str uses",
+            "! uses",
+            "!<tag:yaml.org,2002:str> uses",
+        )
+        for key in variants:
+            with self.subTest(key=key):
+                path.write_text(
+                    "name: Tagged key\npermissions:\n  contents: read\n"
+                    "jobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                    f"      - {key}: owner/action@deadbeef\n",
+                    encoding="utf-8")
+                with self.assertRaisesRegex(policy.PolicyError, "tag"):
+                    policy.check(self.event, "QSOLKCB/RHEL-LAB",
+                                 self.workflows)
+
+    def test_tagged_folded_permission_key_rejected(self):
+        path = self.workflows / "tagged-permission.yml"
+        path.write_text(
+            "permissions:\n  contents: read\n  !!str pages: >-\n"
+            "    write\n",
+            encoding="utf-8")
+        with self.assertRaisesRegex(policy.PolicyError, "tag"):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
+
+    def test_digit_named_yaml_alias_action_key_rejected(self):
+        path = self.workflows / "numeric-alias.yml"
+        path.write_text(
+            "name: &0 uses\npermissions:\n  contents: read\n"
+            "jobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n"
+            "      - *0: owner/action@deadbeef\n",
+            encoding="utf-8")
+        with self.assertRaisesRegex(policy.PolicyError, "anchor"):
+            policy.check(self.event, "QSOLKCB/RHEL-LAB", self.workflows)
 
     def test_cli_fail_closed(self):
         self.event["repository"]["has_pages"] = True
